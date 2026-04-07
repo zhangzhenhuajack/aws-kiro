@@ -1,0 +1,314 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'ALB ENI Monitor Solution - Automatically configures Traffic Mirror sessions for ALB ENIs'
+Parameters: 
+  ALBDNSPatterns: 
+    Type: String
+    Description: 'Comma-separated list of ALB DNS patterns to monitor (e.g., "dify-alb*",api-gw-*", or "*" for all)'
+    Default: 'dify-alb*'
+  TrafficMirrorTargetId: 
+    Type: String
+    Description: 'ID of the existing Traffic Mirror Target (e.g., tmt-0123456789abcdef)'
+  TrafficMirrorFilterId: 
+    Type: String
+    Description: 'ID of the existing Traffic Mirror Filter (e.g., tmf-0123456789abcdef)'
+  LambdaTimeout: 
+    Type: Number
+    Description: 'Timeout for the Lambda function in seconds'
+    Default: 30
+    MinValue: 3
+    MaxValue: 900
+  LambdaMemorySize: 
+    Type: Number
+    Description: 'Memory size for the Lambda function in MB'
+    Default: 128
+    MinValue: 128
+    MaxValue: 10240
+  SessionNumber: 
+    Type: Number
+    Description: 'Session number for Traffic Mirror sessions (lower numbers have higher priority)'
+    Default: 100
+    MinValue: 1
+    MaxValue: 32766
+
+Resources: 
+  # IAM Role for Lambda function
+  ALBENIMonitorRole: 
+    Type: AWS::IAM::Role
+    Properties: 
+      AssumeRolePolicyDocument: 
+        Version: '2012-10-17'
+        Statement: 
+          - Effect: Allow
+            Principal: 
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns: 
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies: 
+        - PolicyName: ALBENIMonitorPolicy
+          PolicyDocument: 
+            Version: '2012-10-17'
+            Statement: 
+              - Effect: Allow
+                Action: 
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:CreateTrafficMirrorTarget
+                  - ec2:CreateTrafficMirrorSession
+                  - ec2:DescribeTrafficMirrorTargets
+                  - ec2:DescribeTrafficMirrorFilters
+                  - ec2:DescribeTrafficMirrorSessions
+                  - ec2:DeleteTrafficMirrorTarget
+                  - ec2:DeleteTrafficMirrorSession
+                  - ec2:CreateTags
+                Resource: '*'
+
+  # Lambda Function
+  ALBENIMonitorFunction: 
+    Type: AWS::Lambda::Function
+    Properties: 
+      FunctionName: ALBENIMonitorFunction
+      Handler: index.lambda_handler
+      Role: !GetAtt ALBENIMonitorRole.Arn
+      Runtime: python3.14
+      Timeout: !Ref LambdaTimeout
+      MemorySize: !Ref LambdaMemorySize
+      Environment: 
+        Variables: 
+          ALB_DNS_PATTERNS: !Ref ALBDNSPatterns
+          TRAFFIC_MIRROR_TARGET_ID: !Ref TrafficMirrorTargetId
+          TRAFFIC_MIRROR_FILTER_ID: !Ref TrafficMirrorFilterId
+          SESSION_NUMBER: !Ref SessionNumber
+      Code: 
+        ZipFile: |
+          import json
+          import boto3
+          import os
+          import logging
+          import time
+          import fnmatch
+
+          # Configure logging
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          # Get environment variables
+          ALB_DNS_PATTERNS = os.environ.get('ALB_DNS_PATTERNS', 'dify-alb*')
+          TRAFFIC_MIRROR_TARGET_ID = os.environ.get('TRAFFIC_MIRROR_TARGET_ID')
+          TRAFFIC_MIRROR_FILTER_ID = os.environ.get('TRAFFIC_MIRROR_FILTER_ID')
+          SESSION_NUMBER = int(os.environ.get('SESSION_NUMBER', '100'))
+
+          # Validate required environment variables
+          if not TRAFFIC_MIRROR_TARGET_ID or not TRAFFIC_MIRROR_FILTER_ID:
+              raise ValueError("TRAFFIC_MIRROR_TARGET_ID and TRAFFIC_MIRROR_FILTER_ID must be set")
+
+          # Parse patterns into a list
+          patterns = [p.strip() for p in ALB_DNS_PATTERNS.split(',') if p.strip()]
+          if '*' not in ALB_DNS_PATTERNS and not patterns:
+              patterns = ['*'] # fallback
+
+          def lambda_handler(event, context):
+              """ Lambda function to monitor ALB ENI changes and configure Traffic Mirror """
+              logger.info(f"Received event: {json.dumps(event)}")
+
+              # Check if this is an EC2 API call event
+              if 'detail' not in event:
+                  logger.info("Not an EC2 API call event, skipping")
+                  return { 'statusCode': 200, 'body': json.dumps('Not an EC2 API call event') }
+
+              detail = event['detail']
+              event_name = detail.get('eventName', '')
+
+              # Handle CreateNetworkInterface event
+              if event_name == 'CreateNetworkInterface':
+                  response_elements = detail.get('responseElements', {})
+                  if response_elements is None:
+                      logger.warning("responseElements is None, skipping")
+                      return { 'statusCode': 200, 'body': json.dumps('responseElements is None') }
+
+                  network_interface = response_elements.get('networkInterface', {})
+                  if not network_interface:
+                      logger.warning("networkInterface not found in responseElements, skipping")
+                      return { 'statusCode': 200, 'body': json.dumps('networkInterface not found') }
+
+                  # Extract description
+                  description = network_interface.get('description', '')
+                  # Skip if not ELB/ALB interface
+                  if not description.startswith('ELB '):
+                      logger.info(f"Not an ELB interface (description: {description}), skipping")
+                      return { 'statusCode': 200, 'body': json.dumps('Not an ELB interface') }
+
+                  # Extract dns_prefix from description
+                  try:
+                      if ' app/' in description or ' net/' in description:
+                          alb_full_name = description.split('/')[1]
+                      else:
+                          alb_full_name = description.replace('ELB ', '').strip()
+                  except Exception as e:
+                      logger.warning(f"Failed to parse ALB name from description: {description}, error: {str(e)}")
+                      return { 'statusCode': 400, 'body': json.dumps('Failed to parse ALB name') }
+
+                  # Match using fnmatch with user-defined patterns
+                  matched = False
+                  for pattern in patterns:
+                      if fnmatch.fnmatch(alb_full_name.lower(), pattern.lower()):
+                          matched = True
+                          break
+
+                  if not matched:
+                      logger.info(f"ALB '{alb_full_name}' does not match any pattern ({ALB_DNS_PATTERNS}), skipping")
+                      return { 'statusCode': 200, 'body': json.dumps('ALB does not match pattern') }
+
+                  logger.info(f"Matched ALB ENI: {alb_full_name} with pattern(s): {ALB_DNS_PATTERNS}")
+
+                  # Get ENI ID
+                  eni_id = network_interface.get('networkInterfaceId')
+                  if not eni_id:
+                      logger.warning("ENI ID not found, skipping")
+                      return { 'statusCode': 200, 'body': json.dumps('ENI ID not found') }
+
+                  logger.info(f"Found new ALB ENI: {eni_id}")
+
+                  # Add the ENI as a Traffic Mirror source
+                  try:
+                      ec2 = boto3.client('ec2')
+                      # Wait for ENI to be attached
+                      if not wait_for_eni_attached(ec2, eni_id):
+                          raise Exception(f"ENI {eni_id} did not become attached within the timeout period")
+
+                      # Create Traffic Mirror session
+                      session_id = create_traffic_mirror_session(ec2, eni_id, description, alb_full_name)
+                      return { 
+                          'statusCode': 200, 
+                          'body': json.dumps(f'Successfully created Traffic Mirror session {session_id} for ENI {eni_id}') 
+                      }
+                  except Exception as e:
+                      error_msg = f"Error adding ENI {eni_id} as Traffic Mirror source: {str(e)}"
+                      logger.error(error_msg)
+                      return { 'statusCode': 500, 'body': json.dumps(f'Error: {error_msg}') }
+
+              # For other event types, just log and return success
+              logger.info(f"Event {event_name} not handled, skipping")
+              return { 'statusCode': 200, 'body': json.dumps(f'Event {event_name} not handled') }
+
+          def wait_for_eni_attached(ec2_client, eni_id, max_attempts=12, delay=10):
+              """ Wait for an ENI to be attached (in-use status) """
+              logger.info(f"Waiting for ENI {eni_id} to be attached...")
+              for attempt in range(max_attempts):
+                  try:
+                      response = ec2_client.describe_network_interfaces(NetworkInterfaceIds=[eni_id])
+                      eni = response['NetworkInterfaces'][0]
+                      status = eni.get('Status')
+                      attachment = eni.get('Attachment', {})
+                      attachment_state = attachment.get('Status', 'none')
+                      if status == 'in-use' and attachment_state == 'attached':
+                          logger.info(f"ENI {eni_id} is now in-use and attached")
+                          return True
+                      logger.info(f"ENI {eni_id} status is {status}, attachment state: {attachment_state}, waiting... (attempt {attempt + 1}/{max_attempts})")
+                  except Exception as e:
+                      logger.warning(f"Error checking ENI status: {str(e)}")
+                  time.sleep(delay)
+              return False
+
+          def create_traffic_mirror_session(ec2_client, eni_id, description, alb_full_name):
+              """ Create Traffic Mirror session for an ENI """
+              # Check if already has a session
+              try:
+                  existing_sessions = ec2_client.describe_traffic_mirror_sessions(
+                      Filters=[{'Name': 'network-interface-id', 'Values': [eni_id]}]
+                  )
+                  if existing_sessions.get('TrafficMirrorSessions'):
+                      logger.info(f"ENI {eni_id} already has a Traffic Mirror session")
+                      return existing_sessions['TrafficMirrorSessions'][0].get('TrafficMirrorSessionId')
+              except Exception as e:
+                  logger.warning(f"Error checking existing sessions: {str(e)}")
+
+              # Create new session
+              logger.info(f"Creating Traffic Mirror session for ENI {eni_id}")
+              try:
+                  session_response = ec2_client.create_traffic_mirror_session(
+                      NetworkInterfaceId=eni_id,
+                      TrafficMirrorTargetId=TRAFFIC_MIRROR_TARGET_ID,
+                      TrafficMirrorFilterId=TRAFFIC_MIRROR_FILTER_ID,
+                      SessionNumber=SESSION_NUMBER,
+                      Description=f'ALB ENI {eni_id} Traffic Mirror Session',
+                      TagSpecifications=[
+                          {
+                              'ResourceType': 'traffic-mirror-session',
+                              'Tags': [
+                                  {'Key': 'Name', 'Value': alb_full_name},
+                                  {'Key': 'stla_custom_1', 'Value': 'apimonitor'},
+                                  {'Key': 'stla_custom_2', 'Value': 'mgt'},
+                                  {'Key': 'stla_custom_3', 'Value': 'awslpmieu'},
+                                  {'Key': 'AutoCreated', 'Value': 'true'}
+                              ]
+                          }
+                      ]
+                  )
+              except Exception as e:
+                  raise Exception(f"Failed to create session: {str(e)}")
+
+              session_id = session_response['TrafficMirrorSession']['TrafficMirrorSessionId']
+              logger.info(f"Created Traffic Mirror session {session_id} for ALB {alb_full_name}")
+              return session_id
+
+  # EventBridge Rule
+  ALBENIChangeMonitorRule: 
+    Type: AWS::Events::Rule
+    Properties: 
+      Name: ALB-ENI-Change-Monitor
+      Description: 'Monitors EC2 API calls for ALB ENI changes'
+      EventPattern: 
+        source: 
+          - aws.ec2
+        detail-type: 
+          - 'AWS API Call via CloudTrail'
+        detail: 
+          eventSource: 
+            - ec2.amazonaws.com
+          eventName: 
+            - CreateNetworkInterface
+            - DeleteNetworkInterface
+            - ModifyNetworkInterfaceAttribute
+      State: ENABLED
+      Targets: 
+        - Id: ALBENIMonitorFunctionTarget
+          Arn: !GetAtt ALBENIMonitorFunction.Arn
+
+  # Permission for EventBridge to invoke Lambda
+  LambdaPermissionForEventBridge: 
+    Type: AWS::Lambda::Permission
+    Properties: 
+      FunctionName: !Ref ALBENIMonitorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ALBENIChangeMonitorRule.Arn
+
+  # CloudWatch Log Group for Lambda
+  ALBENIMonitorLogGroup: 
+    Type: AWS::Logs::LogGroup
+    Properties: 
+      LogGroupName: !Sub '/aws/lambda/${ALBENIMonitorFunction}'
+      RetentionInDays: 30
+
+Outputs: 
+  LambdaFunctionName: 
+    Description: 'Name of the Lambda function'
+    Value: !Ref ALBENIMonitorFunction
+  LambdaFunctionArn: 
+    Description: 'ARN of the Lambda function'
+    Value: !GetAtt ALBENIMonitorFunction.Arn
+  EventBridgeRuleName: 
+    Description: 'Name of the EventBridge rule'
+    Value: !Ref ALBENIChangeMonitorRule
+  EventBridgeRuleArn: 
+    Description: 'ARN of the EventBridge rule'
+    Value: !GetAtt ALBENIChangeMonitorRule.Arn
+  IAMRoleName: 
+    Description: 'Name of the IAM role'
+    Value: !Ref ALBENIMonitorRole
+  IAMRoleArn: 
+    Description: 'ARN of the IAM role'
+    Value: !GetAtt ALBENIMonitorRole.Arn
+  LogGroupName: 
+    Description: 'Name of the CloudWatch Log Group'
+    Value: !Ref ALBENIMonitorLogGroup
